@@ -1,35 +1,23 @@
 """
-Data loading + light preprocessing for the PHC Case Management dashboard.
+Data loading for the PHC dashboard.
 
-IMPORTANT (Streamlit Cloud): build the .cache.parquet file locally with
-build_cache.py and commit it to the repo BEFORE deploying/pushing. Every
-deploy is a fresh container, so if no parquet is committed, the deployed
-app is forced to parse the full raw .xlsx with openpyxl on every cold
-start - which is memory-heavy enough on a 765K-row file to get the app
-OOM-killed before it ever finishes loading. With a committed parquet
-present, load_data() skips the raw-file parse entirely.
-
-MEMORY NOTE: this file used to also build four full-length Python-list
-columns (Judges_List, Petitioner_Advocate_List, Respondent_Advocate_List,
-All_Advocates_List) and store them permanently on the 765K-row DataFrame.
-A Python list object (plus a str object per name inside it) carries heavy
-per-object overhead - across 4 columns x 765K rows that was very likely
-400-500MB all on its own, which is what kept OOM-killing the app on
-Streamlit Cloud's ~1GB cap even after the parquet-cache and cache_resource
-fixes (those fixed load *speed*, not the standing memory footprint of the
-loaded DataFrame). Those list columns are gone now. Name lookups/filters
-are computed on demand instead - see build_name_indexes(), judge_mask(),
-advocate_mask() below.
+Saaf data data/peshawar/cases/*.parquet mein hai (roz scraper/update_peshawar.py isay barhata hai).
+Streamlit Cloud ki 1 GB memory ki wajah se dashboard FIRST_YEAR se pehle ki files (2017-2023) nahi kholta.
+Yahan sirf woh columns load hote hain jo app.py istemal karta hai, purane naamon ke sath.
 """
-import os
 import re
+from pathlib import Path
+
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import streamlit as st
 
-MONTH_NUM = {
-    'JANUARY': 1, 'FEBRUARY': 2, 'MARCH': 3, 'APRIL': 4, 'MAY': 5, 'JUNE': 6,
-    'JULY': 7, 'AUGUST': 8, 'SEPTEMBER': 9, 'OCTOBER': 10, 'NOVEMBER': 11, 'DECEMBER': 12,
-}
+CASES = Path(__file__).resolve().parent / "data" / "peshawar" / "cases"
+
+
+FIRST_YEAR = "2024"
 
 
 def _split_names(raw, sep_pattern=r'&|,|/| and '):
@@ -40,107 +28,57 @@ def _split_names(raw, sep_pattern=r'&|,|/| and '):
     return [p.strip(' .,') for p in parts if p.strip(' .,')]
 
 
-@st.cache_resource(show_spinner="Loading case data (first run only - this is cached after)...")
-def load_data(source_path: str) -> pd.DataFrame:
-    parquet_path = os.path.splitext(source_path)[0] + ".cache.parquet"
+def data_version() -> tuple:
+    """Kisi bhi mahine ki file badle to cache khud naya ban jata hai."""
+    return tuple((p.name, p.stat().st_mtime) for p in sorted(CASES.glob("*.parquet")) if p.name >= FIRST_YEAR)
 
-    if os.path.exists(parquet_path):
-        df = pd.read_parquet(parquet_path)
-    else:
-        ext = os.path.splitext(source_path)[1].lower()
-        if ext == ".csv":
-            df = pd.read_csv(source_path, dtype=str, encoding="utf-8-sig")
-        else:
-            df = pd.read_excel(source_path, dtype=str)
-        df = _prepare(df)
-        try:
-            df.to_parquet(parquet_path)
-        except Exception:
-            pass  # caching is a nice-to-have, not required
 
+BENCHES = ["Peshawar", "Abbottabad", "Mingora", "Bannu", "D.I.Khan"]
+
+
+@st.cache_resource(show_spinner="Loading case data...", max_entries=2)
+def load_data(version: tuple, bench: str = "Peshawar") -> pd.DataFrame:
+    """bench: BENCHES mein se ek, ya "All benches"."""
+    keep = [("Listing", "=", "Hearing")] + ([("City", "=", bench)] if bench in BENCHES else [])
+    # Arrow mein dictionary-encoded parhte hain: har naam memory mein ek hi dafa rehta hai
+    text = ["Judges", "Case_Category", "Section", "Case_No", "Case_Title", "Petitioner_Advocates",
+            "Respondent_Advocates", "Quality"]
+    tables = []
+    for name, _ in version:
+        t = pq.read_table(CASES / name, columns=["Date", "City", "Court_No", "Judge_Count", "Sr_No", "Case_Text", "Listing"] + text,
+                          filters=keep).drop_columns(["Listing"])
+        case = pc.if_else(pc.equal(t["Case_No"], ""), t["Case_Text"], t["Case_No"])
+        t = t.set_column(t.schema.get_field_index("Case_No"), "Case_No", case).drop_columns(["Case_Text"])
+        # Mingora ki list par court number nahi hota, sirf D.B / S.B. Sab benches ikatthi hon to sheher ka naam sath.
+        city, court = t["City"], pc.fill_null(pc.cast(t["Court_No"], pa.string()), "")
+        court = pc.if_else(pc.and_(pc.equal(city, "Mingora"), pc.equal(court, "")),
+                           pc.if_else(pc.greater(t["Judge_Count"], 1), "D.B", "S.B"), court)
+        if bench not in BENCHES:
+            court = pc.if_else(pc.or_(pc.equal(city, "Peshawar"), pc.equal(court, "")), court,
+                               pc.binary_join_element_wise(pc.cast(city, pa.string()), court, " "))
+        t = t.set_column(t.schema.get_field_index("Court_No"), "Court_No", pc.dictionary_encode(court))
+        t = t.drop_columns(["City", "Judge_Count"])
+        for c in text:
+            col = pc.cast(t[c], pa.string())
+            if c.endswith("Advocates"):
+                col = pc.replace_substring(col, "; ", ", ")
+            t = t.set_column(t.schema.get_field_index(c), c, pc.dictionary_encode(col))
+        tables.append(t.replace_schema_metadata(None))
+    df = pa.concat_tables(tables).unify_dictionaries().to_pandas()
+    del tables
+    pa.default_memory_pool().release_unused()
+    df = df.rename(columns={"Date": "Hearing_Date", "Petitioner_Advocates": "Petitioner_Advocate"})
+    for c in ("Sr_No",):
+        df[c] = df[c].astype("Int64").astype("string").fillna("").astype(object).astype("category")
+    df["Day"] = df["Hearing_Date"].dt.day_name().str.upper().astype(object).astype("category")
+    df["Day_Norm"] = df["Day"]
+    df["Year"] = df["Hearing_Date"].dt.year.astype(str).astype(object).astype("category")
+    df["Needs_Review"] = (df.pop("Quality") == "partial").map({True: "Yes", False: "No"}).astype("category")
     return df
 
 
-def _prepare(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    for col in df.columns:
-        df[col] = df[col].fillna("")
-
-    year_num = pd.to_numeric(df["Year"].str.strip(), errors="coerce")
-    month_num = df["Month"].str.strip().str.upper().map(MONTH_NUM)
-    day_num = pd.to_numeric(df["Date"].str.strip(), errors="coerce")
-
-    primary_date = pd.to_datetime(
-        pd.DataFrame({"year": year_num, "month": month_num, "day": day_num}),
-        errors="coerce",
-    )
-
-    src_extract = df["Source_File"].astype(str).str.extract(r'(\d{4})_(\d{2})_(\d{2})_')
-    fallback_date = pd.to_datetime(
-        pd.DataFrame({
-            "year": pd.to_numeric(src_extract[0], errors="coerce"),
-            "month": pd.to_numeric(src_extract[1], errors="coerce"),
-            "day": pd.to_numeric(src_extract[2], errors="coerce"),
-        }),
-        errors="coerce",
-    )
-
-    df["Hearing_Date"] = primary_date.fillna(fallback_date)
-
-    # Date, raw Month, Source_File, System_ID, and Page are either only
-    # needed to build Hearing_Date above (Date, Month, Source_File) or
-    # aren't referenced anywhere in app.py at all (System_ID, Page).
-    # Confirmed via grep across app.py before removing - none of the five
-    # are read again after this point. Dropping them here keeps ~62MB of
-    # columns (measured on the real 765K-row dataset) off the DataFrame for
-    # the rest of its cached lifetime, since it lives in memory for as long
-    # as the Streamlit process does.
-    df = df.drop(columns=[c for c in
-                           ["Date", "Month", "Source_File", "System_ID", "Page"]
-                           if c in df.columns])
-
-    # NOTE: Judges_List / Petitioner_Advocate_List / Respondent_Advocate_List /
-    # All_Advocates_List used to be built and stored here as full-length
-    # Python-list columns. They're gone - see the module docstring. The raw
-    # Judges / Petitioner_Advocate / Respondent_Advocates string columns are
-    # kept as-is; use build_name_indexes()/judge_mask()/advocate_mask()
-    # below wherever the app used to reach for a _List column.
-
-    DAY_NORM = {
-        "MON": "MONDAY", "MONDAY": "MONDAY",
-        "TUE": "TUESDAY", "TUESDAY": "TUESDAY",
-        "WED": "WEDNESDAY", "WEDNESDAY": "WEDNESDAY",
-        "THU": "THURSDAY", "THURSDAY": "THURSDAY",
-        "FRI": "FRIDAY", "FRIDAY": "FRIDAY",
-        "SAT": "SATURDAY", "SATURDAY": "SATURDAY",
-        "SUN": "SUNDAY", "SUNDAY": "SUNDAY",
-    }
-    df["Day_Norm"] = df["Day"].str.upper().str.strip().map(DAY_NORM).fillna("")
-
-    # Downcast the handful of low-cardinality, highly repetitive text
-    # columns to `category` dtype - a meaningful memory cut on a dataset
-    # this size, with no behavior change for equality/groupby/value_counts.
-    for col in ["Court_No", "Case_Category", "Day_Norm", "Year", "Needs_Review", "Section"]:
-        if col in df.columns:
-            df[col] = df[col].astype("category")
-
-    # Judges / advocate / case-title text is a different situation: it's
-    # only worth converting to category if values genuinely repeat a lot
-    # across the 765K rows (e.g. the same judge or advocate appearing on
-    # many cases). If a column is closer to unique-per-row, category dtype
-    # adds overhead (a categories array PLUS an integer code per row) on
-    # top of what object dtype already costs, instead of saving anything.
-    # Rather than guess, measure the actual repeat ratio at load time and
-    # only convert columns that are genuinely repetitive (<50% unique).
-    for col in ["Judges", "Petitioner_Advocate", "Respondent_Advocates", "Case_Title"]:
-        if col in df.columns and len(df) > 0 and df[col].nunique() / len(df) < 0.5:
-            df[col] = df[col].astype("category")
-
-    return df
-
-
-@st.cache_resource(show_spinner=False)
-def build_name_indexes(_df: pd.DataFrame) -> dict:
+@st.cache_resource(show_spinner=False, max_entries=6)
+def build_name_indexes(_df: pd.DataFrame, bench: str = "", version: tuple = ()) -> dict:
     """
     Precompute small, cheap-to-hold lookups derived from the raw Judges /
     Petitioner_Advocate / Respondent_Advocates string columns, once, without
@@ -188,7 +126,7 @@ def judge_mask(judges_series: pd.Series, name: str) -> pd.Series:
 
 
 @st.cache_data(show_spinner=False, max_entries=30, ttl=1800)
-def filter_by_judge(_df: pd.DataFrame, name: str) -> pd.DataFrame:
+def filter_by_judge(_df: pd.DataFrame, name: str, bench: str = "", version: tuple = ()) -> pd.DataFrame:
     """Cached wrapper around judge_mask() for the full 765K-row df.
 
     Streamlit reruns the ENTIRE script top-to-bottom on every widget

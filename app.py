@@ -8,7 +8,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from data_loader import load_data, build_name_indexes, judge_mask, advocate_mask, top_names, unique_names, filter_by_judge
+from data_loader import BENCHES, data_version, load_data, build_name_indexes, judge_mask, advocate_mask, top_names, unique_names, filter_by_judge
 
 # Must be the very first Streamlit command in the script. A real favicon
 # and browser-tab title (instead of Streamlit's generic default) is one of
@@ -734,18 +734,18 @@ def flag_anomalous_months(monthly_series: pd.Series, z_thresh: float = 2.0):
     return clean[z_scores.abs() > z_thresh]
 
 # ----------------------------- DATA PATH -----------------------------
-DEFAULT_DATA_PATH = "cause_lists_combined_2017_Jan_to_2026_July_MASTER.xlsx"
-DEFAULT_PARQUET_PATH = os.path.splitext(DEFAULT_DATA_PATH)[0] + ".cache.parquet"
-
-if os.path.exists(DEFAULT_DATA_PATH) or os.path.exists(DEFAULT_PARQUET_PATH):
-    try:
-        df = load_data(DEFAULT_DATA_PATH)
-        name_idx = build_name_indexes(df)
-    except Exception as e:
-        st.error(f"Couldn't load the case data ({type(e).__name__}: {e}). Try reloading in a moment.")
-        st.stop()
-else:
-    st.error(f"Couldn't find '{DEFAULT_DATA_PATH}' or its cached parquet. Put the combined cause-list file (or its .cache.parquet) next to this script.")
+_version = data_version()
+if not _version:
+    st.error("No data files found in data/peshawar/cases.")
+    st.stop()
+with st.container(key="bench_row"):
+    BENCH = st.selectbox("Bench", BENCHES + ["All benches"], key="bench", width=280,
+                         help="Abbottabad, Mingora, Bannu and D.I.Khan are on record from September 2026 only.")
+try:
+    df = load_data(_version, BENCH)
+    name_idx = build_name_indexes(df, BENCH, _version)
+except Exception as e:
+    st.error(f"Couldn't load the case data ({type(e).__name__}: {e}). Try reloading in a moment.")
     st.stop()
 
 _max_date = df["Hearing_Date"].max()
@@ -755,14 +755,14 @@ DATA_START = _min_date.strftime("%b %Y") if pd.notna(_min_date) else "N/A"
 DATA_END = _max_date.strftime("%b %Y") if pd.notna(_max_date) else "N/A"
 
 # ----------------------------- SIDEBAR (global, presentational) -----------------------------
-ALL_FILTER_KEYS = ["ov_year", "ov_day", "infra_judge", "infra_year", "infra_cat", "dist_court", "judge_pick"]
+ALL_FILTER_KEYS = ["bench", "ov_year", "ov_day", "infra_judge", "infra_year", "infra_cat", "dist_court", "judge_pick"]
 with st.sidebar:
     st.markdown(f'<div style="font-weight:700;color:{TEXT_DARK};font-size:1.05rem;margin-bottom:4px;">'
                 f'\u2696\ufe0f PHC Dashboard</div>', unsafe_allow_html=True)
     st.caption("Dataset overview")
     st.markdown(
         f'<div style="font-size:0.85rem;line-height:1.9;color:{TEXT_MUTED};">'
-        f'Total cases: <strong style="color:{TEXT_DARK};">{len(df):,}</strong><br>'
+        f'Total hearings: <strong style="color:{TEXT_DARK};">{len(df):,}</strong><br>'
         f'Courts on record: <strong style="color:{TEXT_DARK};">{df.loc[df["Court_No"] != "", "Court_No"].nunique():,}</strong><br>'
         f'Coverage: <strong style="color:{TEXT_DARK};">{DATA_START} \u2013 {DATA_END}</strong><br>'
         f'Last hearing on record: <strong style="color:{TEXT_DARK};">{LAST_UPDATED}</strong>'
@@ -781,7 +781,7 @@ with st.sidebar:
 st.markdown(
     f'<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">'
     f'<div class="phc-title" style="display:flex;align-items:center;gap:12px;">'
-    f'<span>\u2696\ufe0f Peshawar High Court<br>Case Management</span></div>'
+    f'<span>\u2696\ufe0f Peshawar High Court<br>Case Management \u00b7 {BENCH}</span></div>'
     f'<span style="display:inline-flex;align-items:center;gap:6px;background:{MUTED_BG};'
     f'border:1px solid {BORDER};border-radius:999px;padding:6px 14px;font-size:0.8rem;'
     f'color:{TEXT_MUTED};font-weight:500;white-space:nowrap;">'
@@ -1152,6 +1152,9 @@ with tab_infra:
         fdf = fdf[fdf["Year"] == year_pick]
     if cat_pick != "All":
         fdf = fdf[fdf["Case_Category"] == cat_pick]
+    if fdf.empty:
+        st.warning("No cases match these filters. Showing all cases instead.")
+        fdf = df
 
     filter_summary_bar(
         {"Justice": judge_pick, "Year": year_pick, "Category": cat_pick},
@@ -1503,7 +1506,7 @@ with tab_judge:
 
     section_chip("Filter")
     judge_pick = st.selectbox("Justice Name", judge_names, key="judge_pick")
-    fdf = filter_by_judge(df, judge_pick)
+    fdf = filter_by_judge(df, judge_pick, BENCH, _version)
 
     section_chip("Snapshot")
     lawyers_f = len(unique_names(fdf["Petitioner_Advocate"]) | unique_names(fdf["Respondent_Advocates"]))
