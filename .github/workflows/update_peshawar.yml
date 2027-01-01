@@ -52,3 +52,4 @@ jobs:
               title: `Peshawar update fail - ${new Date().toISOString().slice(0,10)}`,
               body: `Log: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
             })
+
